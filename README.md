@@ -1,0 +1,299 @@
+# Vanilla RAG Memory Benchmark
+
+一个面向服务器部署的朴素 RAG 基线，同时提供 Agent Memory Leaderboard
+兼容的同步 Add/Search API、本地 Smoke 和公开数据回放工具。
+
+当前版本：`0.3.0`
+
+## 系统边界
+
+项目包含两条互相独立但复用 Embedding 的链路：
+
+```text
+离线基准：JSONL -> 切块 -> Embedding -> FAISS -> Top-k -> Answer -> 指标
+
+赛事服务：Add -> SQLite 持久化向量 -> user_id 隔离 -> Search -> 证据列表
+```
+
+赛事服务只返回记忆证据，不生成最终答案。官方平台负责 Answer 和 Eval。
+本地工具只能用于预检和公开数据分析，不能生成官方 Smoke/Full 成绩。
+
+课程比赛提交时以平台页面要求为准；如果平台接收 GitHub 仓库地址，由平台拉取
+本仓库并构建运行，不需要参赛者提供公网服务器。仓库不得提交 `.env`、API 密钥、
+本地数据库、模型缓存、公开评测原始数据或运行结果。
+
+## 服务器要求
+
+- Linux 服务器；
+- Python 3.10 至 3.12，或 Docker；
+- 首次启动能访问 Hugging Face，或者提前准备本地模型目录；
+- 建议至少 8 GB 内存；完整公开集实验建议使用 GPU；
+- 自行托管参赛时需要公网 HTTPS 地址。
+
+默认模型是 `BAAI/bge-small-en-v1.5`。可以通过 `EMBEDDING_MODEL` 改成
+Hugging Face 模型名或服务器本地目录。建立数据库以后不要直接更换模型；不同
+模型的向量维度可能不一致。如需更换，应使用新的数据库文件重新写入数据。
+
+英文 BGE 模型默认使用其检索查询前缀。其他模型可通过
+`EMBEDDING_QUERY_PREFIX` 设置前缀；显式设置为空字符串可关闭前缀。模型和查询
+前缀共同构成数据库的 embedding 身份。
+
+## Python 部署
+
+```bash
+cd vanilla-rag-benchmark
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+export MEMORY_API_KEY='replace-with-a-long-random-secret'
+export MEMORY_DB_PATH='artifacts/memory.db'
+export EMBEDDING_MODEL='BAAI/bge-small-en-v1.5'
+
+uvicorn vanilla_rag.api:app --app-dir src --host 0.0.0.0 --port 8000 --workers 1
+```
+
+第一次启动需要加载或下载模型，因此 `/health` 可能需要等待。正式部署建议在
+Uvicorn 前增加 Nginx/Caddy HTTPS 反向代理。当前 SQLite 方案使用单个 Uvicorn
+worker，避免每个进程重复加载模型。
+
+## Docker 部署
+
+```bash
+docker build -t vanilla-rag-memory:0.3.0 .
+docker run --rm -p 8000:8000 \
+  -e MEMORY_API_KEY='replace-with-a-long-random-secret' \
+  -e EMBEDDING_MODEL='BAAI/bge-small-en-v1.5' \
+  -v "$(pwd)/artifacts:/app/artifacts" \
+  vanilla-rag-memory:0.3.0
+```
+
+模型缓存较大，正式服务器可额外挂载 Hugging Face 缓存目录。不要把密钥写入
+Dockerfile、镜像、GitHub 或公开 URL。
+
+数据库会记录首次使用的 embedding 模型身份。如果后续配置成不同模型，服务会
+拒绝打开已有数据库，避免不同模型的向量被静默混用。
+
+也可以复制 `.env.example` 为服务器上的 `.env`，修改密钥后使用 Compose：
+
+```bash
+docker compose up --build -d
+docker compose logs -f memory-api
+```
+
+## 赛事 API
+
+### Health
+
+```bash
+curl http://127.0.0.1:8000/health
+```
+
+Health 不需要鉴权。Add 和 Search 支持以下任意一种鉴权：
+
+```text
+X-Api-Key: <MEMORY_API_KEY>
+Authorization: Bearer <MEMORY_API_KEY>
+Authorization: Token <MEMORY_API_KEY>
+```
+
+### Add
+
+```bash
+curl -X POST http://127.0.0.1:8000/add \
+  -H 'Content-Type: application/json' \
+  -H "X-Api-Key: $MEMORY_API_KEY" \
+  -d '{
+    "request_id":"local:sample:chunk-0",
+    "messages":[{"role":"user","timestamp":1704067200000,"content":"Ada Lovelace wrote notes about the Analytical Engine."}],
+    "user_id":"local:sample:user-0",
+    "session_id":"local:sample:session-0"
+  }'
+```
+
+Add 是同步接口。返回 HTTP 200 时，数据已写入 SQLite 且可以立即 Search。相同
+`request_id` 和相同内容重复提交是幂等的；同一 ID 配合不同内容返回 HTTP 409。
+
+### Search
+
+```bash
+curl -X POST http://127.0.0.1:8000/search \
+  -H 'Content-Type: application/json' \
+  -H "X-Api-Key: $MEMORY_API_KEY" \
+  -d '{
+    "query":"Who wrote notes about the Analytical Engine?",
+    "options":["A. Ada Lovelace","B. Grace Hopper"],
+    "user_id":"local:sample:user-0",
+    "top_k":100
+  }'
+```
+
+Search 只访问完全相同 `user_id` 下的记忆，按相关性降序返回最多 `top_k` 条证据。
+默认检索模式为朴素 RAG 使用的稠密向量检索。实验性的 BM25/RRF 混合检索无需
+迁移已有数据库，可以通过 `MEMORY_RETRIEVAL_MODE=hybrid` 启用；
+`MEMORY_RRF_K` 和 `MEMORY_LEXICAL_WEIGHT` 用于调整融合强度。
+
+## 本地 Smoke
+
+服务启动后执行：
+
+```bash
+python scripts/local_smoke.py \
+  --base-url http://127.0.0.1:8000 \
+  --api-key "$MEMORY_API_KEY"
+```
+
+脚本会验证 Health、Add 字段回传、幂等、冲突、Search Schema、选择题、空用户和
+跨用户隔离。它不会联系赛事官网，也不会消耗官方 Smoke 配额。
+
+完成后重启容器，再执行一次脚本并手动搜索之前写入的用户，以验证挂载目录和
+数据库恢复。正式 Smoke 前还应在服务器上进行并发和长时间稳定性测试。
+
+安装依赖并配置环境变量后，可先执行服务器环境检查和小规模负载测试：
+
+```bash
+python scripts/server_preflight.py
+python scripts/load_test.py \
+  --base-url http://127.0.0.1:8000 \
+  --api-key "$MEMORY_API_KEY" \
+  --users 8 --searches-per-user 10 --concurrency 4
+```
+
+## 本地赛事流程回放
+
+`scripts/local_benchmark.py` 接受规范化 JSONL。每行代表一个隔离样本：
+
+```json
+{"id":"sample-001","session_id":"session-001","messages":[{"role":"user","timestamp":1704067200000,"content":"memory text"}],"questions":[{"id":"q-001","question":"question text","answer":"gold answer","options":["A","B"]}]}
+```
+
+示例回放：
+
+```bash
+python scripts/local_benchmark.py \
+  --input data/sample_competition.jsonl \
+  --output artifacts/sample_api_results.jsonl \
+  --base-url http://127.0.0.1:8000 \
+  --api-key "$MEMORY_API_KEY" \
+  --run-label sample-v1 \
+  --top-k 100
+```
+
+脚本按官方的 20 条消息/2,000 词边界组装 Add，逐题调用 Search，并计算简单的
+`answer_in_context_rate`。公开数据集需要先转换成上述规范格式。该指标用于排错，
+不是官方总分。
+
+LoCoMo-Refined 和 LongMemEval 的常见公开格式可以用内置转换器处理：
+
+```bash
+python scripts/prepare_public_data.py locomo \
+  --input /data/locomo.json \
+  --output data/normalized/locomo.jsonl
+
+python scripts/prepare_public_data.py longmemeval \
+  --input /data/longmemeval.json \
+  --output data/normalized/longmemeval.jsonl
+```
+
+公开仓库可能调整字段；转换后先抽查 `messages`、`questions` 和
+`evidence_texts`，再进行整套回放。其他数据集使用本节展示的规范 JSONL 作为
+稳定接入边界。
+
+## 离线 Vanilla RAG
+
+服务器安装依赖后：
+
+```bash
+export PYTHONPATH=src
+
+python -m vanilla_rag.cli index \
+  --documents data/sample_documents.jsonl \
+  --output artifacts/sample_index \
+  --chunk-size 160 \
+  --chunk-overlap 40
+
+python -m vanilla_rag.cli ask \
+  --index artifacts/sample_index \
+  --question "Who developed the Analytical Engine?" \
+  --top-k 3 \
+  --generator none
+
+python -m vanilla_rag.cli evaluate \
+  --index artifacts/sample_index \
+  --questions data/sample_questions.jsonl \
+  --top-k 3 \
+  --generator none \
+  --output artifacts/sample_results.jsonl
+```
+
+自定义模型建索引时，模型名称会写入索引元数据。Ask/Evaluate 不指定
+`--embedding-model` 时会自动复用该名称。
+
+启用端到端回答：
+
+```bash
+export OPENAI_API_KEY='...'
+export OPENAI_BASE_URL='https://api.openai.com/v1'
+
+python -m vanilla_rag.cli evaluate \
+  --index artifacts/sample_index \
+  --questions data/sample_questions.jsonl \
+  --top-k 5 \
+  --generator openai \
+  --chat-model gpt-4o-mini \
+  --output artifacts/llm_results.jsonl
+```
+
+离线指标包括真实的多相关文档 Recall@k、MRR、答案证据覆盖率、EM 和 Token F1。
+没有相关文档标注或没有启用生成时，对应汇总字段返回 `null`，不会伪装成零分。
+
+## HotpotQA 转换
+
+```bash
+python -m vanilla_rag.cli prepare-hotpot \
+  --input /data/hotpot_dev_distractor_v1.json \
+  --output-dir data/hotpot_dev
+```
+
+HotpotQA 是普通多跳 RAG 基准，不是当前 AML 官网列出的正式文本套件。LoCoMo、
+LongMemEval、PersonaMem、CLBench 和 BEAM 等公开集应转换为本项目的规范 JSONL
+后再进行 API 回放。
+
+## 测试
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+当前单元测试不需要下载模型，覆盖切块、指标、SQLite 持久化、幂等和用户隔离。
+FastAPI、SentenceTransformer、Docker 和真实模型的端到端验证需要在安装完整依赖
+的服务器上执行。
+
+## 评测数据清理
+
+查看数据库统计：
+
+```bash
+python scripts/memory_admin.py --db artifacts/memory.db stats
+```
+
+按照评测 `user_id` 前缀删除某次运行的数据：
+
+```bash
+python scripts/memory_admin.py --db artifacts/memory.db \
+  purge-prefix --user-prefix 'eval:<run_id>:' --confirm
+```
+
+删除前应保留官方要求的必要审计信息，但不得保留评测原文副本超过许可期限。
+
+## 正式评测前检查
+
+1. 固定 Git Commit、镜像标签、依赖、模型和配置；
+2. 本地 Smoke 全部通过；
+3. 重启恢复、并发、限流和长时间运行通过；
+4. 公开数据集无缺失样本，跨用户泄漏率为零；
+5. 公网 HTTPS Health/Add/Search 可从外部访问；
+6. 使用官方 Smoke 修正集成差异；
+7. 最后才启动 Full。
+
+公开赛事契约摘要见 [docs/competition-contract.md](docs/competition-contract.md)。
