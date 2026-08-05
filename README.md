@@ -3,7 +3,7 @@
 一个面向服务器部署的朴素 RAG 基线，同时提供 Agent Memory Leaderboard
 兼容的同步 Add/Search API、本地 Smoke 和公开数据回放工具。
 
-当前版本：`0.3.0`
+当前版本：`0.4.0`
 
 ## 系统边界
 
@@ -49,6 +49,9 @@ pip install -r requirements.txt
 export MEMORY_API_KEY='replace-with-a-long-random-secret'
 export MEMORY_DB_PATH='artifacts/memory.db'
 export EMBEDDING_MODEL='BAAI/bge-small-en-v1.5'
+export MEMORY_RETRIEVAL_MODE='enhanced'
+export MEMORY_CONTEXT_MESSAGES='1'
+export MEMORY_LEXICAL_WEIGHT='0.25'
 
 uvicorn vanilla_rag.api:app --app-dir src --host 0.0.0.0 --port 8000 --workers 1
 ```
@@ -60,12 +63,15 @@ worker，避免每个进程重复加载模型。
 ## Docker 部署
 
 ```bash
-docker build -t vanilla-rag-memory:0.3.0 .
+docker build -t vanilla-rag-memory:0.4.0 .
 docker run --rm -p 8000:8000 \
   -e MEMORY_API_KEY='replace-with-a-long-random-secret' \
   -e EMBEDDING_MODEL='BAAI/bge-small-en-v1.5' \
+  -e MEMORY_RETRIEVAL_MODE='enhanced' \
+  -e MEMORY_CONTEXT_MESSAGES='1' \
+  -e MEMORY_LEXICAL_WEIGHT='0.25' \
   -v "$(pwd)/artifacts:/app/artifacts" \
-  vanilla-rag-memory:0.3.0
+  vanilla-rag-memory:0.4.0
 ```
 
 模型缓存较大，正式服务器可额外挂载 Hugging Face 缓存目录。不要把密钥写入
@@ -129,9 +135,29 @@ curl -X POST http://127.0.0.1:8000/search \
 ```
 
 Search 只访问完全相同 `user_id` 下的记忆，按相关性降序返回最多 `top_k` 条证据。
-默认检索模式为朴素 RAG 使用的稠密向量检索。实验性的 BM25/RRF 混合检索无需
-迁移已有数据库，可以通过 `MEMORY_RETRIEVAL_MODE=hybrid` 启用；
-`MEMORY_RRF_K` 和 `MEMORY_LEXICAL_WEIGHT` 用于调整融合强度。
+`0.4.0` 默认使用 `MEMORY_RETRIEVAL_MODE=enhanced`：写入时将当前消息与有限的相邻
+消息上下文共同编码，但返回内容仍保持原始消息；选择题会把问题和每个选项分别编码，
+再以保守权重融合；最后使用低权重 BM25/RRF 补充精确实体、编号和日期命中。
+
+`MEMORY_RETRIEVAL_MODE=dense` 保留 `0.3.0` 的朴素稠密基线，`hybrid` 保留原始的
+Dense + BM25/RRF 实验模式。`MEMORY_CONTEXT_MESSAGES`、`MEMORY_OPTION_VIEW_WEIGHT`、
+`MEMORY_RRF_K` 和 `MEMORY_LEXICAL_WEIGHT` 控制增强检索。上下文编码会改变已存向量的
+语义身份；从 `dense` 切换到启用上下文的 `enhanced` 时必须使用新的数据库文件重新写入。
+
+### 0.4.0 公开数据验证
+
+`0.4.0` 冻结前在公开 LoCoMo10 数据的 1,533 个有答案、有证据问题上进行了配对验证，
+每个系统使用相同消息、`BAAI/bge-small-en-v1.5` 和 `Top K=90`。该实验没有读取或分析
+任何官方 Smoke 私有负载。
+
+| 模式 | Evidence Recall@90 | 零召回问题 | 全召回问题 | Answer literal hit |
+| --- | ---: | ---: | ---: | ---: |
+| `dense` (`0.3.0` 基线) | 0.7965 | 224 | 1,124 | 0.3183 |
+| `enhanced` (`0.4.0`) | 0.8822 | 109 | 1,267 | 0.3399 |
+
+逐题比较为增强版胜 228、平 1,259、负 46；10 个会话的平均 Evidence Recall 均未下降。
+16 路并发、160 次 Search 的本地负载测试无失败，Search P95 为 0.349 秒。以上结果仅用于
+公开数据回归和工程选型，不是官方榜单成绩。
 
 ## 本地 Smoke
 

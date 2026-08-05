@@ -48,6 +48,20 @@ class MisleadingEmbedder:
         return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
 
 
+class RecordingEmbedder(DeterministicEmbedder):
+    def __init__(self):
+        self.document_batches = []
+        self.query_batches = []
+
+    def encode_documents(self, texts):
+        self.document_batches.append(list(texts))
+        return super().encode_documents(texts)
+
+    def encode_queries(self, texts):
+        self.query_batches.append(list(texts))
+        return super().encode_queries(texts)
+
+
 class MemoryStoreTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -106,6 +120,81 @@ class MemoryStoreTests(unittest.TestCase):
 
         hybrid_store = SQLiteMemoryStore(path, MisleadingEmbedder(), retrieval_mode="hybrid")
         self.assertIn("PROJECT_ZEPHYR", hybrid_store.search("u1", "PROJECT_ZEPHYR", 1)[0].content)
+
+    def test_contextual_embeddings_include_neighboring_messages(self):
+        path = Path(self.directory.name) / "context.db"
+        embedder = RecordingEmbedder()
+        store = SQLiteMemoryStore(path, embedder, context_messages=1)
+        store.add(
+            "context-r1",
+            "u1",
+            "s1",
+            [
+                MemoryMessage("user", "The launch code is 7319"),
+                MemoryMessage("assistant", "I will remember that code"),
+            ],
+        )
+
+        self.assertEqual(
+            embedder.document_batches[0],
+            [
+                "user: The launch code is 7319\nNext assistant: I will remember that code",
+                "assistant: I will remember that code\nPrevious user: The launch code is 7319",
+            ],
+        )
+        returned = [hit.content.lower() for hit in store.search("u1", "remember", 2)]
+        self.assertTrue(any("launch code" in content for content in returned))
+        self.assertTrue(any("remember that code" in content for content in returned))
+        self.assertTrue(all("\nassistant:" not in content for content in returned))
+        with self.assertRaisesRegex(ValueError, "embedding model does not match"):
+            SQLiteMemoryStore(path, RecordingEmbedder(), context_messages=0)
+
+    def test_enhanced_search_encodes_options_as_separate_views(self):
+        path = Path(self.directory.name) / "multi-view.db"
+        embedder = RecordingEmbedder()
+        store = SQLiteMemoryStore(
+            path,
+            embedder,
+            retrieval_mode="enhanced",
+            lexical_weight=0,
+            option_view_weight=0.2,
+        )
+        store.add("multi-r1", "u1", "s1", [MemoryMessage("user", "Ada wrote the notes")])
+        store.search(
+            "u1",
+            "Who wrote the notes?",
+            1,
+            ["A. Ada Lovelace", "B. Grace Hopper"],
+        )
+
+        self.assertEqual(
+            embedder.query_batches[-1],
+            [
+                "Who wrote the notes?",
+                "Who wrote the notes?\nCandidate answer: A. Ada Lovelace",
+                "Who wrote the notes?\nCandidate answer: B. Grace Hopper",
+            ],
+        )
+
+    def test_enhanced_search_recovers_exact_lexical_match(self):
+        path = Path(self.directory.name) / "enhanced.db"
+        store = SQLiteMemoryStore(
+            path,
+            MisleadingEmbedder(),
+            retrieval_mode="enhanced",
+            lexical_weight=0.25,
+        )
+        store.add(
+            "enhanced-r1",
+            "u1",
+            "s1",
+            [
+                MemoryMessage("user", "PROJECT_ZEPHYR launch code is 7319"),
+                MemoryMessage("user", "The weekly status meeting moved to Tuesday"),
+            ],
+        )
+
+        self.assertIn("PROJECT_ZEPHYR", store.search("u1", "PROJECT_ZEPHYR", 1)[0].content)
 
 
 if __name__ == "__main__":

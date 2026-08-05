@@ -106,28 +106,41 @@ class SQLiteMemoryStore:
         retrieval_mode: str = "dense",
         rrf_k: int = 60,
         lexical_weight: float = 1.0,
+        context_messages: int = 0,
+        option_view_weight: float = 0.2,
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
-        self.embedding_identity = str(
+        embedding_identity = str(
             getattr(
                 embedder,
                 "identity",
                 getattr(embedder, "model_name", f"{embedder.__class__.__module__}.{embedder.__class__.__qualname__}"),
             )
         )
+        self.embedding_identity = (
+            embedding_identity
+            if context_messages == 0
+            else f"{embedding_identity}|context=v1:{context_messages}"
+        )
         self.chunk_tokens = chunk_tokens
         self.overlap_tokens = overlap_tokens
-        if retrieval_mode not in {"dense", "hybrid"}:
-            raise ValueError("retrieval_mode must be 'dense' or 'hybrid'")
+        if retrieval_mode not in {"dense", "hybrid", "enhanced"}:
+            raise ValueError("retrieval_mode must be 'dense', 'hybrid', or 'enhanced'")
         if rrf_k <= 0:
             raise ValueError("rrf_k must be positive")
         if lexical_weight < 0:
             raise ValueError("lexical_weight must be non-negative")
+        if context_messages < 0:
+            raise ValueError("context_messages must be non-negative")
+        if not 0.0 <= option_view_weight <= 1.0:
+            raise ValueError("option_view_weight must be between 0 and 1")
         self.retrieval_mode = retrieval_mode
         self.rrf_k = rrf_k
         self.lexical_weight = lexical_weight
+        self.context_messages = context_messages
+        self.option_view_weight = option_view_weight
         self._embedding_lock = threading.RLock()
         self._initialize()
 
@@ -204,6 +217,43 @@ class SQLiteMemoryStore:
             return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         return datetime.fromtimestamp(value / 1000, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
+    def _embedding_text(
+        self,
+        messages: list[MemoryMessage],
+        message_index: int,
+        content: str,
+    ) -> str:
+        if self.context_messages == 0:
+            return content
+        current = messages[message_index]
+        lines = [f"{current.role}: {content}"]
+        excerpt_tokens = max(16, min(96, self.chunk_tokens // 3))
+        for distance in range(1, self.context_messages + 1):
+            previous_index = message_index - distance
+            if previous_index >= 0:
+                previous = messages[previous_index]
+                body = self._context_excerpt(previous.content, excerpt_tokens, from_end=True)
+                if body:
+                    lines.append(f"Previous {previous.role}: {body}")
+            next_index = message_index + distance
+            if next_index < len(messages):
+                following = messages[next_index]
+                body = self._context_excerpt(following.content, excerpt_tokens, from_end=False)
+                if body:
+                    lines.append(f"Next {following.role}: {body}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _context_excerpt(text: str, token_limit: int, from_end: bool) -> str:
+        matches = list(TOKEN_PATTERN.finditer(text))
+        if not matches:
+            return ""
+        if len(matches) <= token_limit:
+            return text.strip()
+        if from_end:
+            return text[matches[-token_limit].start() : matches[-1].end()].strip()
+        return text[matches[0].start() : matches[token_limit - 1].end()].strip()
+
     def add(self, request_id: str, user_id: str, session_id: str, messages: list[MemoryMessage]) -> int:
         payload_hash = self._payload_hash(user_id, session_id, messages)
         with closing(self._connect()) as connection:
@@ -224,18 +274,27 @@ class SQLiteMemoryStore:
                     ).fetchone()[0]
                 )
 
-        pending: list[tuple[str, str, str, int | None, str]] = []
+        pending: list[tuple[str, str, str, int | None, str, str]] = []
         for message_index, message in enumerate(messages):
             chunks = split_memory_text(message.content, self.chunk_tokens, self.overlap_tokens)
             for chunk_index, content in enumerate(chunks):
                 identity = f"{request_id}:{message_index}:{chunk_index}"
                 memory_id = "mem_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
-                pending.append((memory_id, message.role, content, message.timestamp, self._timestamp(message.timestamp)))
+                pending.append(
+                    (
+                        memory_id,
+                        message.role,
+                        content,
+                        message.timestamp,
+                        self._timestamp(message.timestamp),
+                        self._embedding_text(messages, message_index, content),
+                    )
+                )
         if not pending:
             raise ValueError("messages produced no searchable content")
 
         with self._embedding_lock:
-            vectors = self.embedder.encode_documents([item[2] for item in pending])
+            vectors = self.embedder.encode_documents([item[5] for item in pending])
         vectors = np.asarray(vectors, dtype=np.float32)
         if vectors.ndim != 2 or vectors.shape[0] != len(pending):
             raise ValueError("Embedder returned an invalid document vector matrix")
@@ -266,7 +325,7 @@ class SQLiteMemoryStore:
                 (request_id, user_id, session_id, payload_hash, now),
             )
             for item, vector in zip(pending, vectors):
-                memory_id, role, content, source_timestamp, created_at = item
+                memory_id, role, content, source_timestamp, created_at, _ = item
                 connection.execute(
                     """
                     INSERT INTO memories(
@@ -310,23 +369,35 @@ class SQLiteMemoryStore:
             return []
 
         retrieval_query = query
+        query_views = [query]
         if options:
             retrieval_query += "\nOptions:\n" + "\n".join(options)
+            if self.retrieval_mode == "enhanced":
+                query_views.extend(f"{query}\nCandidate answer: {option}" for option in options)
+            else:
+                query_views = [retrieval_query]
         with self._embedding_lock:
-            query_vector = np.asarray(self.embedder.encode_queries([retrieval_query]), dtype=np.float32)
-        if query_vector.ndim != 2 or query_vector.shape[0] != 1:
+            query_vectors = np.asarray(self.embedder.encode_queries(query_views), dtype=np.float32)
+        if query_vectors.ndim != 2 or query_vectors.shape[0] != len(query_views):
             raise ValueError("Embedder returned an invalid query vector matrix")
         dimension = int(rows[0]["dimension"])
-        if query_vector.shape[1] != dimension:
+        if query_vectors.shape[1] != dimension:
             raise ValueError("Query embedding dimension does not match stored memories")
 
         matrix = np.vstack(
             [np.frombuffer(row["embedding"], dtype=np.float32, count=dimension) for row in rows]
         )
-        dense_scores = matrix @ query_vector[0]
+        view_scores = matrix @ query_vectors.T
+        dense_scores = view_scores[:, 0]
+        if self.retrieval_mode == "enhanced" and len(query_views) > 1:
+            option_scores = np.max(view_scores[:, 1:], axis=1)
+            dense_scores = dense_scores + self.option_view_weight * np.maximum(
+                option_scores - dense_scores,
+                0.0,
+            )
         result_scores = dense_scores
         positions = np.argsort(-dense_scores, kind="stable")
-        if self.retrieval_mode == "hybrid" and self.lexical_weight > 0:
+        if self.retrieval_mode in {"hybrid", "enhanced"} and self.lexical_weight > 0:
             lexical = bm25_scores([str(row["content"]) for row in rows], retrieval_query)
             fused = np.zeros(len(rows), dtype=np.float32)
             for rank, position in enumerate(positions):

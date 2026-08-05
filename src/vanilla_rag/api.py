@@ -66,9 +66,11 @@ def get_store() -> SQLiteMemoryStore:
     database = os.environ.get("MEMORY_DB_PATH", "artifacts/memory.db")
     chunk_tokens = int(os.environ.get("MEMORY_CHUNK_TOKENS", "320"))
     overlap_tokens = int(os.environ.get("MEMORY_CHUNK_OVERLAP", "40"))
-    retrieval_mode = os.environ.get("MEMORY_RETRIEVAL_MODE", "dense").lower()
+    retrieval_mode = os.environ.get("MEMORY_RETRIEVAL_MODE", "enhanced").lower()
     rrf_k = int(os.environ.get("MEMORY_RRF_K", "60"))
-    lexical_weight = float(os.environ.get("MEMORY_LEXICAL_WEIGHT", "1.0"))
+    lexical_weight = float(os.environ.get("MEMORY_LEXICAL_WEIGHT", "0.25"))
+    context_messages = int(os.environ.get("MEMORY_CONTEXT_MESSAGES", "1"))
+    option_view_weight = float(os.environ.get("MEMORY_OPTION_VIEW_WEIGHT", "0.2"))
     return SQLiteMemoryStore(
         database,
         build_embedder(model, device, query_prefix),
@@ -77,6 +79,8 @@ def get_store() -> SQLiteMemoryStore:
         retrieval_mode=retrieval_mode,
         rrf_k=rrf_k,
         lexical_weight=lexical_weight,
+        context_messages=context_messages,
+        option_view_weight=option_view_weight,
     )
 
 
@@ -105,7 +109,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Vanilla RAG Memory API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Vanilla RAG Memory API", version="0.4.0", lifespan=lifespan)
 
 
 @app.get("/health", response_model=HealthResponse)
