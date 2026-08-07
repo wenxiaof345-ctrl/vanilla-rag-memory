@@ -31,7 +31,18 @@ def timestamp_ms(value: object) -> int | None:
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
-        return None
+        parsed = None
+        for date_format in (
+            "%I:%M %p on %d %B, %Y",
+            "%I:%M %p on %d %b, %Y",
+        ):
+            try:
+                parsed = datetime.strptime(text, date_format)
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return int(parsed.timestamp() * 1000)

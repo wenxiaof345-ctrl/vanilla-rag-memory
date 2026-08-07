@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from .embeddings import build_embedder
 from .memory_store import MemoryMessage, RequestConflictError, SQLiteMemoryStore
+from .reranking import build_reranker
 
 
 class MessagePayload(BaseModel):
@@ -66,11 +67,29 @@ def get_store() -> SQLiteMemoryStore:
     database = os.environ.get("MEMORY_DB_PATH", "artifacts/memory.db")
     chunk_tokens = int(os.environ.get("MEMORY_CHUNK_TOKENS", "320"))
     overlap_tokens = int(os.environ.get("MEMORY_CHUNK_OVERLAP", "40"))
-    retrieval_mode = os.environ.get("MEMORY_RETRIEVAL_MODE", "enhanced").lower()
+    retrieval_mode = os.environ.get("MEMORY_RETRIEVAL_MODE", "hybrid").lower()
     rrf_k = int(os.environ.get("MEMORY_RRF_K", "60"))
-    lexical_weight = float(os.environ.get("MEMORY_LEXICAL_WEIGHT", "0.25"))
-    context_messages = int(os.environ.get("MEMORY_CONTEXT_MESSAGES", "1"))
-    option_view_weight = float(os.environ.get("MEMORY_OPTION_VIEW_WEIGHT", "0.2"))
+    lexical_weight = float(os.environ.get("MEMORY_LEXICAL_WEIGHT", "0.5"))
+    context_messages = int(os.environ.get("MEMORY_CONTEXT_MESSAGES", "0"))
+    option_view_weight = float(os.environ.get("MEMORY_OPTION_VIEW_WEIGHT", "0"))
+    reranker_model = os.environ.get("MEMORY_RERANKER_MODEL", "").strip()
+    reranker_device = os.environ.get("MEMORY_RERANKER_DEVICE") or device
+    reranker_batch_size = int(os.environ.get("MEMORY_RERANKER_BATCH_SIZE", "32"))
+    reranker_max_length = int(os.environ.get("MEMORY_RERANKER_MAX_LENGTH", "512"))
+    rerank_candidates = int(os.environ.get("MEMORY_RERANK_CANDIDATES", "200"))
+    temporal_enrichment = os.environ.get("MEMORY_TEMPORAL_ENRICHMENT", "false").lower() == "true"
+    result_window = int(os.environ.get("MEMORY_RESULT_WINDOW", "1"))
+    result_window_seed_k = int(os.environ.get("MEMORY_RESULT_WINDOW_SEED_K", "20"))
+    reranker = (
+        build_reranker(
+            reranker_model,
+            device=reranker_device,
+            batch_size=reranker_batch_size,
+            max_length=reranker_max_length,
+        )
+        if reranker_model
+        else None
+    )
     return SQLiteMemoryStore(
         database,
         build_embedder(model, device, query_prefix),
@@ -81,6 +100,11 @@ def get_store() -> SQLiteMemoryStore:
         lexical_weight=lexical_weight,
         context_messages=context_messages,
         option_view_weight=option_view_weight,
+        reranker=reranker,
+        rerank_candidates=rerank_candidates,
+        temporal_enrichment=temporal_enrichment,
+        result_window=result_window,
+        result_window_seed_k=result_window_seed_k,
     )
 
 
@@ -109,7 +133,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Vanilla RAG Memory API", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="Vanilla RAG Memory API", version="0.6.0", lifespan=lifespan)
 
 
 @app.get("/health", response_model=HealthResponse)

@@ -3,17 +3,20 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import threading
+from calendar import monthrange
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
 
 from .chunking import TOKEN_PATTERN
 from .embeddings import Embedder
+from .reranking import Reranker
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,85 @@ def lexical_tokens(text: str) -> list[str]:
         for token in TOKEN_PATTERN.findall(text)
         if any(character.isalnum() or character == "_" for character in token)
     ]
+
+
+def _shift_months(value: datetime, months: int) -> datetime:
+    month_index = value.year * 12 + value.month - 1 + months
+    year, zero_based_month = divmod(month_index, 12)
+    month = zero_based_month + 1
+    day = min(value.day, monthrange(year, month)[1])
+    return value.replace(year=year, month=month, day=day)
+
+
+def _shift_years(value: datetime, years: int) -> datetime:
+    year = value.year + years
+    day = min(value.day, monthrange(year, value.month)[1])
+    return value.replace(year=year, day=day)
+
+
+def _format_date(value: datetime) -> str:
+    return f"{value:%B} {value.day}, {value.year}"
+
+
+def _format_month(value: datetime) -> str:
+    return f"{value:%B} {value.year}"
+
+
+def _format_week(value: datetime) -> str:
+    start = value - timedelta(days=value.weekday())
+    end = start + timedelta(days=6)
+    return f"{_format_date(start)} through {_format_date(end)}"
+
+
+def _relative_time_annotations(content: str, message_time: datetime) -> list[str]:
+    rules = (
+        (r"\blast night\b", _format_date(message_time - timedelta(days=1))),
+        (r"\byesterday\b", _format_date(message_time - timedelta(days=1))),
+        (r"\btomorrow\b", _format_date(message_time + timedelta(days=1))),
+        (r"\b(?:today|tonight)\b", _format_date(message_time)),
+        (r"\blast week\b", _format_week(message_time - timedelta(weeks=1))),
+        (r"\bthis week\b", _format_week(message_time)),
+        (r"\bnext week\b", _format_week(message_time + timedelta(weeks=1))),
+        (r"\blast month\b", _format_month(_shift_months(message_time, -1))),
+        (r"\bthis month\b", _format_month(message_time)),
+        (r"\bnext month\b", _format_month(_shift_months(message_time, 1))),
+        (r"\blast year\b", str(message_time.year - 1)),
+        (r"\bthis year\b", str(message_time.year)),
+        (r"\bnext year\b", str(message_time.year + 1)),
+    )
+    annotations: list[str] = []
+    seen: set[str] = set()
+    for pattern, resolved in rules:
+        for match in re.finditer(pattern, content, flags=re.IGNORECASE):
+            phrase = match.group(0).casefold()
+            if phrase not in seen:
+                annotations.append(f"{match.group(0)} = {resolved}")
+                seen.add(phrase)
+
+    quantities = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
+    ago_pattern = re.compile(
+        r"\b(?P<count>a|an|one|two|three|\d+)\s+"
+        r"(?P<unit>day|week|month|year)s?\s+ago\b",
+        flags=re.IGNORECASE,
+    )
+    for match in ago_pattern.finditer(content):
+        phrase = match.group(0).casefold()
+        if phrase in seen:
+            continue
+        raw_count = match.group("count").casefold()
+        count = quantities.get(raw_count, int(raw_count) if raw_count.isdigit() else 1)
+        unit = match.group("unit").casefold()
+        if unit == "day":
+            resolved_time = message_time - timedelta(days=count)
+        elif unit == "week":
+            resolved_time = message_time - timedelta(weeks=count)
+        elif unit == "month":
+            resolved_time = _shift_months(message_time, -count)
+        else:
+            resolved_time = _shift_years(message_time, -count)
+        annotations.append(f"{match.group(0)} = {_format_date(resolved_time)}")
+        seen.add(phrase)
+    return annotations
 
 
 def bm25_scores(documents: list[str], query: str, k1: float = 1.5, b: float = 0.75) -> np.ndarray:
@@ -108,6 +190,11 @@ class SQLiteMemoryStore:
         lexical_weight: float = 1.0,
         context_messages: int = 0,
         option_view_weight: float = 0.2,
+        reranker: Reranker | None = None,
+        rerank_candidates: int = 200,
+        temporal_enrichment: bool = False,
+        result_window: int = 0,
+        result_window_seed_k: int = 30,
     ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,11 +223,22 @@ class SQLiteMemoryStore:
             raise ValueError("context_messages must be non-negative")
         if not 0.0 <= option_view_weight <= 1.0:
             raise ValueError("option_view_weight must be between 0 and 1")
+        if rerank_candidates <= 0:
+            raise ValueError("rerank_candidates must be positive")
+        if result_window < 0:
+            raise ValueError("result_window must be non-negative")
+        if result_window_seed_k <= 0:
+            raise ValueError("result_window_seed_k must be positive")
         self.retrieval_mode = retrieval_mode
         self.rrf_k = rrf_k
         self.lexical_weight = lexical_weight
         self.context_messages = context_messages
         self.option_view_weight = option_view_weight
+        self.reranker = reranker
+        self.rerank_candidates = rerank_candidates
+        self.temporal_enrichment = temporal_enrichment
+        self.result_window = result_window
+        self.result_window_seed_k = result_window_seed_k
         self._embedding_lock = threading.RLock()
         self._initialize()
 
@@ -360,8 +458,9 @@ class SQLiteMemoryStore:
         with closing(self._connect()) as connection:
             rows = connection.execute(
                 """
-                SELECT id, role, content, source_timestamp, created_at, embedding, dimension
+                SELECT id, session_id, role, content, source_timestamp, created_at, embedding, dimension
                 FROM memories WHERE user_id = ?
+                ORDER BY rowid
                 """,
                 (user_id,),
             ).fetchall()
@@ -411,22 +510,100 @@ class SQLiteMemoryStore:
             positions = np.lexsort((-dense_scores, -fused))
             result_scores = fused
 
+        if self.reranker is not None:
+            candidate_count = min(len(rows), max(top_k, self.rerank_candidates))
+            candidate_positions = np.asarray(positions[:candidate_count], dtype=np.int64)
+            candidate_documents = [
+                self._result_content(rows[int(position)])
+                for position in candidate_positions
+            ]
+            rerank_scores = np.asarray(
+                self.reranker.score(query, candidate_documents),
+                dtype=np.float32,
+            ).reshape(-1)
+            if rerank_scores.shape[0] != candidate_count or not np.all(np.isfinite(rerank_scores)):
+                raise ValueError("Reranker returned invalid scores")
+            rerank_order = np.lexsort(
+                (-result_scores[candidate_positions], -rerank_scores)
+            )
+            positions = candidate_positions[rerank_order]
+            result_scores = np.full(len(rows), -np.inf, dtype=np.float32)
+            result_scores[candidate_positions] = rerank_scores
+
         limit = min(top_k, len(rows))
-        positions = positions[:limit]
+        if self.result_window:
+            positions = self._expand_result_positions(positions, rows, limit)
+        else:
+            positions = positions[:limit]
         results: list[MemoryHit] = []
         for position in positions:
             row = rows[int(position)]
             timestamp = self._timestamp(row["source_timestamp"]) if row["source_timestamp"] is not None else row["created_at"]
-            content = f"[{row['role']} | {timestamp}] {row['content']}"
+            score = float(result_scores[int(position)])
+            if not math.isfinite(score):
+                score = 0.0
             results.append(
                 MemoryHit(
                     id=str(row["id"]),
-                    content=content,
-                    score=float(result_scores[int(position)]),
+                    content=self._result_content(row),
+                    score=score,
                     created_at=str(timestamp),
                 )
             )
         return results
+
+    def _expand_result_positions(
+        self,
+        positions: np.ndarray,
+        rows: list[sqlite3.Row],
+        limit: int,
+    ) -> np.ndarray:
+        expanded: list[int] = []
+        seen: set[int] = set()
+
+        def add(position: int) -> None:
+            if 0 <= position < len(rows) and position not in seen and len(expanded) < limit:
+                seen.add(position)
+                expanded.append(position)
+
+        seed_count = min(self.result_window_seed_k, len(positions))
+        for raw_position in positions[:seed_count]:
+            position = int(raw_position)
+            add(position)
+            for distance in range(1, self.result_window + 1):
+                for neighbor in (position - distance, position + distance):
+                    if (
+                        0 <= neighbor < len(rows)
+                        and rows[neighbor]["session_id"] == rows[position]["session_id"]
+                    ):
+                        add(neighbor)
+
+        for raw_position in positions:
+            add(int(raw_position))
+        return np.asarray(expanded, dtype=np.int64)
+
+    def _result_content(self, row: sqlite3.Row) -> str:
+        if self.temporal_enrichment:
+            if row["source_timestamp"] is None:
+                return f"[{row['role']}] {row['content']}"
+            message_time = datetime.fromtimestamp(
+                row["source_timestamp"] / 1000,
+                tz=timezone.utc,
+            )
+            rendered = (
+                f"[{row['role']} | Message date: {_format_date(message_time)} "
+                f"at {message_time:%H:%M} UTC] {row['content']}"
+            )
+            annotations = _relative_time_annotations(str(row["content"]), message_time)
+            if annotations:
+                rendered += f" [Resolved relative dates: {'; '.join(annotations)}]"
+            return rendered
+        timestamp = (
+            self._timestamp(row["source_timestamp"])
+            if row["source_timestamp"] is not None
+            else row["created_at"]
+        )
+        return f"[{row['role']} | {timestamp}] {row['content']}"
 
     def stats(self) -> dict[str, int]:
         with closing(self._connect()) as connection:

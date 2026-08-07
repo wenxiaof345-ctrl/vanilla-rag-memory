@@ -2,6 +2,7 @@ import hashlib
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -62,6 +63,18 @@ class RecordingEmbedder(DeterministicEmbedder):
         return super().encode_queries(texts)
 
 
+class RecordingReranker:
+    def __init__(self):
+        self.calls = []
+
+    def score(self, query, documents):
+        self.calls.append((query, list(documents)))
+        return np.asarray(
+            [1.0 if "PROJECT_ZEPHYR" in document else 0.0 for document in documents],
+            dtype=np.float32,
+        )
+
+
 class MemoryStoreTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -86,6 +99,69 @@ class MemoryStoreTests(unittest.TestCase):
         self.assertTrue(self.store.search("u1", "beta", 10))
         self.assertTrue(all("beta private marker" not in hit.content for hit in self.store.search("u1", "beta", 10)))
         self.assertEqual(self.store.search("missing", "anything", 10), [])
+
+    def test_temporal_enrichment_resolves_relative_dates(self):
+        path = Path(self.directory.name) / "temporal.db"
+        store = SQLiteMemoryStore(
+            path,
+            DeterministicEmbedder(),
+            temporal_enrichment=True,
+        )
+        timestamp = int(datetime(2023, 1, 20, 16, 4, tzinfo=timezone.utc).timestamp() * 1000)
+        store.add(
+            "temporal-r1",
+            "u1",
+            "s1",
+            [MemoryMessage("user", "I lost my job yesterday and will travel next month.", timestamp)],
+        )
+
+        content = store.search("u1", "job travel", 1)[0].content
+
+        self.assertIn("Message date: January 20, 2023 at 16:04 UTC", content)
+        self.assertIn("yesterday = January 19, 2023", content)
+        self.assertIn("next month = February 2023", content)
+
+    def test_temporal_enrichment_does_not_present_ingestion_time_as_event_time(self):
+        path = Path(self.directory.name) / "missing-timestamp.db"
+        store = SQLiteMemoryStore(
+            path,
+            DeterministicEmbedder(),
+            temporal_enrichment=True,
+        )
+        store.add("temporal-r1", "u1", "s1", [MemoryMessage("user", "No event date supplied.")])
+
+        content = store.search("u1", "event date", 1)[0].content
+
+        self.assertEqual(content, "[user] No event date supplied.")
+
+    def test_result_window_adds_neighbors_and_respects_top_k(self):
+        path = Path(self.directory.name) / "result-window.db"
+        store = SQLiteMemoryStore(
+            path,
+            MisleadingEmbedder(),
+            retrieval_mode="hybrid",
+            lexical_weight=1.0,
+            result_window=1,
+            result_window_seed_k=1,
+        )
+        store.add(
+            "window-r1",
+            "u1",
+            "s1",
+            [
+                MemoryMessage("user", "The preceding local detail."),
+                MemoryMessage("assistant", "The MIDDLE_WINDOW_MARKER appears here."),
+                MemoryMessage("user", "The following local detail."),
+                MemoryMessage("assistant", "An unrelated tail message."),
+            ],
+        )
+
+        results = store.search("u1", "MIDDLE_WINDOW_MARKER", 3)
+
+        self.assertEqual(len(results), 3)
+        self.assertIn("MIDDLE_WINDOW_MARKER", results[0].content)
+        self.assertIn("preceding local detail", results[1].content)
+        self.assertIn("following local detail", results[2].content)
 
     def test_conflicting_request_id_is_rejected(self):
         self.store.add("r1", "u1", "s1", [MemoryMessage("user", "original")])
@@ -195,6 +271,32 @@ class MemoryStoreTests(unittest.TestCase):
         )
 
         self.assertIn("PROJECT_ZEPHYR", store.search("u1", "PROJECT_ZEPHYR", 1)[0].content)
+
+    def test_reranker_reorders_initial_candidates(self):
+        path = Path(self.directory.name) / "reranker.db"
+        reranker = RecordingReranker()
+        store = SQLiteMemoryStore(
+            path,
+            MisleadingEmbedder(),
+            retrieval_mode="dense",
+            reranker=reranker,
+            rerank_candidates=2,
+        )
+        store.add(
+            "reranker-r1",
+            "u1",
+            "s1",
+            [
+                MemoryMessage("user", "PROJECT_ZEPHYR launch code is 7319"),
+                MemoryMessage("user", "The weekly status meeting moved to Tuesday"),
+            ],
+        )
+
+        result = store.search("u1", "What is the project launch code?", 1)
+
+        self.assertIn("PROJECT_ZEPHYR", result[0].content)
+        self.assertEqual(reranker.calls[0][0], "What is the project launch code?")
+        self.assertEqual(len(reranker.calls[0][1]), 2)
 
 
 if __name__ == "__main__":
