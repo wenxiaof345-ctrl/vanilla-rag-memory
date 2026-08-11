@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .embeddings import build_embedder
@@ -15,14 +18,14 @@ from .reranking import build_reranker
 
 
 class MessagePayload(BaseModel):
-    role: Literal["user", "assistant"]
+    role: str = Field(min_length=1)
     content: str = Field(min_length=1)
     timestamp: int | None = None
 
 
 class AddRequest(BaseModel):
     request_id: str = Field(min_length=1)
-    messages: list[MessagePayload] = Field(min_length=1, max_length=20)
+    messages: list[MessagePayload] = Field(min_length=1)
     user_id: str = Field(min_length=1)
     session_id: str = Field(min_length=1)
 
@@ -134,6 +137,30 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Vanilla RAG Memory API", version="0.6.0", lifespan=lifespan)
+
+
+validation_logger = logging.getLogger("vanilla_rag.validation")
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    safe_errors = [
+        {
+            "loc": list(error.get("loc", ())),
+            "type": error.get("type"),
+            "msg": error.get("msg"),
+        }
+        for error in exc.errors()
+    ]
+    validation_logger.warning(
+        "request validation failed path=%s errors=%s",
+        request.url.path,
+        safe_errors,
+    )
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
 
 
 @app.get("/health", response_model=HealthResponse)

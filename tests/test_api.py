@@ -78,6 +78,62 @@ class ApiContractTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertIn("Ada Lovelace", result.json()["data"][0]["content"])
 
+    def test_add_accepts_full_contract_roles_and_large_batches(self):
+        messages = [
+            {
+                "role": "system" if index == 0 else "tool",
+                "content": f"coding trace {index}",
+                "timestamp": 1704067200000 + index,
+            }
+            for index in range(21)
+        ]
+
+        response = self.client.post(
+            "/add",
+            json={
+                "request_id": "full-contract-r1",
+                "messages": messages,
+                "user_id": "full-contract-u1",
+                "session_id": "full-contract-s1",
+            },
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["request_id"], "full-contract-r1")
+
+    def test_validation_diagnostics_do_not_expose_request_content(self):
+        private_content = "PRIVATE-CONTENT-MUST-NOT-APPEAR"
+
+        with self.assertLogs(
+            "vanilla_rag.validation",
+            level="WARNING",
+        ) as captured:
+            response = self.client.post(
+                "/add",
+                json={
+                    "request_id": "invalid-contract-r1",
+                    "messages": [
+                        {
+                            "role": "",
+                            "content": private_content,
+                        }
+                    ],
+                    "user_id": "invalid-contract-u1",
+                    "session_id": "invalid-contract-s1",
+                },
+                headers=self.headers,
+            )
+
+        self.assertEqual(response.status_code, 422)
+        combined = response.text + "\n".join(captured.output)
+        self.assertNotIn(private_content, combined)
+
+        errors = response.json()["detail"]
+        self.assertTrue(errors)
+        for error in errors:
+            self.assertEqual(set(error), {"loc", "type", "msg"})
+
     def test_authentication_and_validation(self):
         response = self.client.post(
             "/search", json={"query": "q", "user_id": "u1", "top_k": 100}
